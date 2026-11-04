@@ -1,0 +1,85 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'psd_editor-session-fonts-'));
+process.env.PSD_EDITOR_USER_FONT_DIR = directory;
+process.env.PSD_EDITOR_MCP_TTL_MIN = '1';
+const fonts = await import('../../server/user-fonts.js');
+const { fontOwnerOf, addUserFonts, listUserFonts, deleteUserFont, userFaces, userFontUsage, libraryGeneration, normalizeFont, LIMITS } = fonts;
+const regular = fs.readFileSync(new URL('../../web/vendor/pdfjs/standard_fonts/LiberationSans-Regular.ttf', import.meta.url));
+const bold = fs.readFileSync(new URL('../../web/vendor/pdfjs/standard_fonts/LiberationSans-Bold.ttf', import.meta.url));
+const aBytes = normalizeFont(regular)[0].bytes.length;
+const bBytes = normalizeFont(bold)[0].bytes.length;
+LIMITS.quotaMB = (aBytes * 2 + bBytes - 1) / 1048576;
+const a = fontOwnerOf({ kind: 'session', sid: 'a'.repeat(32) });
+const b = fontOwnerOf({ kind: 'session', sid: 'b'.repeat(32) });
+const c = fontOwnerOf({ kind: 'session', sid: 'c'.repeat(32) });
+const key = fontOwnerOf({ kind: 'api', keyId: 'k' + 'd'.repeat(24) });
+const realNow = Date.now;
+let now = realNow();
+Date.now = () => now;
+
+try {
+  assert.equal(a, 's_' + 'a'.repeat(32));
+  assert.equal(fontOwnerOf({ kind: 'session', sid: '../invalid' }), null);
+  assert.equal(fontOwnerOf({ kind: 'anon' }), 'anon');
+  const initialGeneration = libraryGeneration();
+  const aFont = addUserFonts(a, regular, 'regular.ttf').added[0];
+  const bFont = addUserFonts(b, bold, 'bold.ttf').added[0];
+  assert.deepEqual(listUserFonts(a).map(f => f.id), [aFont.id]);
+  assert.deepEqual(listUserFonts(b).map(f => f.id), [bFont.id]);
+  assert.equal(listUserFonts(a)[0].bytes, undefined);
+  assert.equal(userFontUsage(a).bytes, aBytes);
+  assert.equal(userFaces(a)[0].bytes().length, aBytes);
+  assert.ok(libraryGeneration() > initialGeneration);
+  assert.deepEqual(fs.readdirSync(directory), [], 'session fonts must not be written to disk');
+  assert.throws(() => deleteUserFont(b, aFont.id), error => error.status === 404);
+  assert.equal(listUserFonts(a).length, 1);
+  assert.equal(addUserFonts(a, regular).skipped.length, 1, 'duplicate upload must not consume more space');
+  assert.throws(() => addUserFonts(c, regular), error => error.status === 413 && /临时字体总量/.test(error.message));
+  assert.deepEqual(listUserFonts(c), [], 'rejected upload must not change the library');
+  const replacement = Buffer.concat([regular, Buffer.alloc(1)]);
+  const replaced = addUserFonts(a, replacement);
+  assert.equal(replaced.skipped[0].id, aFont.id);
+  assert.notEqual(replaced.added[0].id, aFont.id);
+  assert.equal(listUserFonts(a).length, 1, 'same PostScript name must replace the old font');
+  assert.deepEqual(userFaces(a)[0].bytes(), replacement);
+
+  const keyFont = addUserFonts(key, regular).added[0];
+  assert.ok(fs.existsSync(path.join(directory, key, keyFont.id + '.font')));
+  assert.equal(userFaces(key)[0].bytes().length, aBytes);
+  assert.deepEqual(fs.readdirSync(directory), [key], 'key fonts retain their existing storage layout');
+  const quota = LIMITS.quotaMB;
+  LIMITS.quotaMB = aBytes / 1048576;
+  assert.equal(addUserFonts(key, regular).skipped.length, 1, 'duplicate uploads must work even at the quota');
+  LIMITS.quotaMB = quota;
+  LIMITS.count = 1;
+  assert.throws(() => addUserFonts(a, bold), error => error.status === 413);
+  LIMITS.count = 100;
+  assert.throws(() => addUserFonts(c, Buffer.alloc(12)), /字体|sfnt|font/i);
+  assert.deepEqual(listUserFonts(c), []);
+
+  const beforeDelete = libraryGeneration();
+  deleteUserFont(b, bFont.id);
+  assert.ok(libraryGeneration() > beforeDelete);
+  assert.deepEqual(userFaces(b), []);
+  addUserFonts(c, regular);
+  const beforeExpiry = libraryGeneration();
+  now += 60001;
+  assert.deepEqual(listUserFonts(a), []);
+  assert.deepEqual(userFaces(c), []);
+  assert.ok(libraryGeneration() > beforeExpiry);
+  assert.equal(listUserFonts(key).length, 1, 'session expiry must not remove key fonts');
+  addUserFonts(b, bold);
+  assert.equal(listUserFonts(b).length, 1, 'expiry must release the global budget');
+  now += 30000;
+  listUserFonts(b);
+  now += 30001;
+  assert.equal(listUserFonts(b).length, 1, 'reading a live library must renew its idle timeout');
+  console.log('PASS: session font isolation, validation, key compatibility, global quota, expiry and cache generation');
+} finally {
+  Date.now = realNow;
+  fs.rmSync(directory, { recursive: true, force: true });
+}
